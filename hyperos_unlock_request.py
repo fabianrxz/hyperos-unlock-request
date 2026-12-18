@@ -17,7 +17,8 @@ Quick start:
     python hyperos_unlock_request.py               # wait for the next reset and send the request
 
 More options:
-    --offset 30,60,100     arrival times in ms AFTER 00:00 Beijing (default below)
+    --offset 30            arrival time in ms AFTER 00:00 Beijing (default)
+    --offset 30,60,100     explicitly schedule multiple requests (not recommended without verification)
     --cookie FILE          cookie file (default: cookie.txt next to this script)
     --log FILE             also append all output to FILE
     --yes                  never ask for confirmation (for schedulers)
@@ -67,15 +68,11 @@ BODY = json.dumps({"is_retry": False})
 BEIJING = timezone(timedelta(hours=8))
 NTP_SERVERS = ("time.google.com", "pool.ntp.org", "time.windows.com")
 
-# Arrival offsets in ms AFTER 00:00:00.000 Beijing.
-#
-# Xiaomi evaluates only the FIRST request of an account that reaches the server;
-# any other request within roughly the next minute gets apply_result=6
-# ("Please try again in a minute"). So:
-#   * the earliest request is the one that counts and must NOT arrive before 00:00
-#     (it would be evaluated against the previous, already full, quota);
-#   * the extra, later requests cost nothing and only cover a lost/failed first one.
-DEFAULT_OFFSETS_MS = [30, 60, 100, 150, 200, 300]
+# Conservative default: send ONE request, 30 ms after the estimated arrival
+# time at the Beijing quota reset. The original multi-request assumption is not
+# independently verified; multiple requests remain possible only by explicit
+# user choice with --offset 30,60,... .
+DEFAULT_OFFSETS_MS = [30]
 
 # ----------------------------------------------------------------------------- clock
 #
@@ -177,6 +174,8 @@ def load_cookie(path: Path, required: bool = True) -> str:
         if not required:
             return ""
         sys.exit(f"{path} is empty.")
+    if "\r" in cookie or "\n" in cookie:
+        sys.exit(f"{path} must contain the cookie on a single line.")
     if "=" not in cookie:  # only the token value was pasted
         cookie = f"new_bbs_serviceToken={cookie};"
     if "new_bbs_serviceToken=" not in cookie:
@@ -186,6 +185,10 @@ def load_cookie(path: Path, required: bool = True) -> str:
 
 def make_session(cookie: str) -> requests.Session:
     s = requests.Session()
+    # Do not inherit HTTP(S)_PROXY, ALL_PROXY or .netrc settings from the
+    # environment. This avoids an unexpected intermediary or credentials source.
+    # If you intentionally require a proxy, remove this line after reviewing it.
+    s.trust_env = False
     s.headers.update({
         "Accept": "application/json",
         "Accept-Encoding": "gzip",
@@ -206,13 +209,19 @@ def _json(resp: requests.Response):
     return j if isinstance(j, dict) else None
 
 
+def _warm_head(session: requests.Session, timeout: float):
+    """Warm the TLS/keep-alive connection without sending the Xiaomi cookie."""
+    return session.head(BASE, headers={"Cookie": None}, timeout=timeout,
+                        allow_redirects=False)
+
+
 def measure_rtt(session: requests.Session, n: int = 6) -> float:
     """Median round trip (s) over an already open keep-alive connection."""
     samples = []
     for i in range(n + 1):
         try:
             t0 = time.perf_counter()
-            session.head(BASE, timeout=5)
+            _warm_head(session, timeout=5)
             if i > 0:  # the first one may include the TLS handshake
                 samples.append(time.perf_counter() - t0)
         except Exception:
@@ -233,7 +242,7 @@ def warm_all(sessions: list, http_timeout: float = 8, deadline: float | None = N
 
     def hit(i, s):
         try:
-            s.head(BASE, timeout=http_timeout)
+            _warm_head(s, timeout=http_timeout)
         except Exception:
             pass
         done[i] = True
@@ -255,9 +264,11 @@ def check_state(session: requests.Session) -> tuple[str, str]:
     Returns (state, text). state: approved | can_apply | blocked | too_new | expired | unknown | error
     """
     try:
-        resp = session.get(STATE_URL, timeout=10)
+        resp = session.get(STATE_URL, timeout=10, allow_redirects=False)
     except Exception as e:
         return "error", f"Network error: {e}"
+    if 300 <= resp.status_code < 400:
+        return "error", f"HTTP {resp.status_code}: redirect blocked (Location header not followed)."
     j = _json(resp)
     if j is None:
         return "error", f"HTTP {resp.status_code} | unrecognized response: {resp.text[:120]!r}"
@@ -333,13 +344,20 @@ def fire(idx: int, session: requests.Session, send_at: float, offset_ms: int, ta
     try:
         if rehearsal:
             t0 = time.perf_counter()
-            r = session.head(BASE, timeout=10)
+            r = _warm_head(session, timeout=10)
             kind = "rehearsal"
             text = (f"REHEARSAL (nothing requested) | HTTP {r.status_code} | "
                     f"round trip {(time.perf_counter() - t0) * 1000:.0f} ms")
         else:
-            resp = session.post(APPLY_URL, data=BODY, timeout=10)
-            kind, text, deadline = describe(resp)
+            resp = session.post(APPLY_URL, data=BODY, timeout=10, allow_redirects=False)
+            if 300 <= resp.status_code < 400:
+                kind, text, deadline = (
+                    "other",
+                    f"HTTP {resp.status_code} | redirect blocked (Location header not followed).",
+                    None,
+                )
+            else:
+                kind, text, deadline = describe(resp)
             # Calibration hint: the retry date tells which side of the reset the request landed on.
             if kind == "quota" and deadline is not None:
                 if abs(deadline - target) <= 2:
@@ -382,13 +400,17 @@ class _Tee:
 
 def parse_offsets(text: str) -> list[int]:
     try:
-        offsets = sorted(int(x) for x in text.split(",") if x.strip())
+        offsets = sorted(set(int(x.strip()) for x in text.split(",") if x.strip()))
     except ValueError:
         sys.exit("--offset must be one number or several separated by commas, e.g. --offset 30,60,100")
     if not offsets:
         sys.exit("--offset is empty.")
     if min(offsets) < 0:
-        print("[!] Warning: a negative offset can arrive BEFORE 00:00 and waste the day's attempt.")
+        sys.exit("Negative offsets are not allowed: they can arrive before the quota reset.")
+    if max(offsets) > 10000:
+        sys.exit("Offsets above 10000 ms are rejected; check the value you entered.")
+    if len(offsets) > 10:
+        sys.exit("At most 10 offsets are allowed.")
     return offsets
 
 
@@ -405,7 +427,7 @@ def main() -> int:
     mode.add_argument("--rehearsal", "--dry-run", dest="rehearsal", action="store_true",
                       help="full timing dry run with a target ~90 s from now (sends NO unlock request)")
     ap.add_argument("--offset", metavar="MS[,MS...]", default=",".join(map(str, DEFAULT_OFFSETS_MS)),
-                    help="arrival times in ms AFTER 00:00 Beijing (default: %(default)s)")
+                    help="arrival times in ms AFTER 00:00 Beijing (default: one request at %(default)s ms)")
     ap.add_argument("--cookie", metavar="FILE", type=Path, default=Path(__file__).with_name("cookie.txt"),
                     help="cookie file (default: cookie.txt next to this script)")
     ap.add_argument("--log", metavar="FILE", default=None, help="also append all output to FILE")
@@ -457,6 +479,11 @@ def main() -> int:
         print(f"[Target] 00:00:00 Beijing = {fmt_local(target)} (your local time)")
         if target - now() < 90:
             print("[!] Less than 90 s left: there may not be enough time to prepare properly.")
+        if not args.yes:
+            ans = input("This will send a REAL bootloader unlock request to Xiaomi. Continue? (y/N): ")
+            if ans.strip().lower() not in ("y", "yes"):
+                print("Cancelled before scheduling; no unlock request was sent.")
+                return 1
 
     sessions = [make_session(cookie) for _ in offsets]  # one connection per shot
 
